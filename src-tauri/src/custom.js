@@ -301,5 +301,64 @@
     redirectProfileToAll();
   });
 
+  // ==========================================
+  // 6. 外部URLクリック・window.openを横取りしてデフォルトブラウザへ渡す
+  // ==========================================
+  function isExternalHref(href) {
+    if (!href) return false;
+    try {
+      const url = new URL(href, window.location.origin);
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+      const host = url.hostname.toLowerCase();
+      const isInternal =
+        host === 'x.com' ||
+        host.endsWith('.x.com') ||
+        host === 'twitter.com' ||
+        host.endsWith('.twitter.com') ||
+        host.endsWith('.twimg.com');
+      return !isInternal;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // 通常クリック（左クリック）をキャプチャフェーズで横取り
+  document.addEventListener('click', (e) => {
+    const anchor = e.target.closest('a[href]');
+    if (!anchor) return;
+
+    const href = anchor.getAttribute('href');
+    if (isExternalHref(href)) {
+      e.preventDefault();
+      e.stopPropagation();
+      // Rust側の on_navigation を発火させてデフォルトブラウザで開く（画面自体は遷移しない）
+      window.location.assign(anchor.href);
+    }
+  }, true);
+
+  // ホイールクリック（中クリック）も同様に外部ブラウザへ渡す
+  document.addEventListener('auxclick', (e) => {
+    if (e.button !== 1) return;
+    const anchor = e.target.closest('a[href]');
+    if (!anchor) return;
+
+    const href = anchor.getAttribute('href');
+    if (isExternalHref(href)) {
+      e.preventDefault();
+      e.stopPropagation();
+      window.location.assign(anchor.href);
+    }
+  }, true);
+
+  // JS経由の window.open() も外部URLなら on_navigation へ流す
+  const origWindowOpen = window.open;
+  window.open = function (url, target, features) {
+    if (typeof url === 'string' && isExternalHref(url)) {
+      window.location.assign(url);
+      return null;
+    }
+    return origWindowOpen ? origWindowOpen.call(window, url, target, features) : null;
+  };
+
 
 })();
