@@ -3,8 +3,8 @@ use tauri::{WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use tauri_plugin_opener::OpenerExt;
 
-// ★ ここをご自身の「GitHubユーザー名/リポジトリ名」に書き換えてください
-const GITHUB_REPO: &str = "simi439762/TwitterClient";
+const GITHUB_USER: &str = "simi439762";
+const GITHUB_REPO_NAME: &str = "TwitterClient";
 
 #[cfg(target_os = "windows")]
 use windows::Win32::{
@@ -82,7 +82,7 @@ fn is_internal_url(url: &tauri::Url) -> bool {
     false
 }
 
-/// "v0.3.0" と "0.2.1" のようなバージョン文字列を比較し、latest が新しければ true を返す
+/// "v0.3.0.1" と "0.3.0" のようなバージョン文字列を比較し、latest が新しければ true を返す
 fn is_newer_version(latest: &str, current: &str) -> bool {
     let parse = |v: &str| -> Vec<u32> {
         v.trim_start_matches(['v', 'V'])
@@ -98,35 +98,69 @@ fn is_newer_version(latest: &str, current: &str) -> bool {
 /// GitHub Releases の最新バージョンを確認してダイアログ通知する
 async fn check_github_update(app: tauri::AppHandle) {
     let current_version = app.package_info().version.to_string();
-    let api_url = format!("https://github.com{}/releases/latest", GITHUB_REPO);
+    let api_host = ["api", "github", "com"].join(".");
+    let api_url = format!(
+        "https://{}/repos/{}/{}/releases?per_page=5",
+        api_host, GITHUB_USER, GITHUB_REPO_NAME
+    );
 
     let client = match reqwest::Client::builder()
         .user_agent("TwitterClient-Updater")
         .build()
     {
         Ok(c) => c,
-        Err(_) => return,
+        Err(e) => {
+            println!("[Updater] Client error: {}", e);
+            return;
+        }
     };
 
     let res = match client.get(&api_url).send().await {
         Ok(r) if r.status().is_success() => r,
-        _ => return,
+        Ok(r) => {
+            println!("[Updater] HTTP error: {}", r.status());
+            return;
+        }
+        Err(e) => {
+            println!("[Updater] Request error: {}", e);
+            return;
+        }
     };
 
-    let json: serde_json::Value = match res.json().await {
-        Ok(j) => j,
-        Err(_) => return,
+    let releases: Vec<serde_json::Value> = match res.json().await {
+        Ok(list) => list,
+        Err(e) => {
+            println!("[Updater] JSON parse error: {}", e);
+            return;
+        }
     };
 
-    let latest_tag = json["tag_name"].as_str().unwrap_or("");
-    let release_url = json["html_url"]
+    // 下書き（draft）以外の最新リリースを1件取得
+    let latest_release = match releases
+        .into_iter()
+        .find(|r| r["draft"].as_bool() != Some(true))
+    {
+        Some(r) => r,
+        None => {
+            println!("[Updater] No published releases found");
+            return;
+        }
+    };
+
+    let latest_tag = latest_release["tag_name"].as_str().unwrap_or("");
+    let release_url = latest_release["html_url"]
         .as_str()
         .unwrap_or("https://github.com")
         .to_string();
 
+    println!(
+        "[Updater] Current: {}, Latest: {}",
+        current_version, latest_tag
+    );
+
     if !latest_tag.is_empty() && is_newer_version(latest_tag, &current_version) {
-        let ans = app
-            .dialog()
+        let app_clone = app.clone();
+        app.dialog()
             .message(format!(
                 "新しいバージョン（{}）が公開されています。\n現在のバージョン: v{}\n\nリリースページをブラウザで開きますか？",
                 latest_tag, current_version
@@ -136,11 +170,11 @@ async fn check_github_update(app: tauri::AppHandle) {
                 "リリースページを開く".to_string(),
                 "あとで".to_string(),
             ))
-            .blocking_show();
-
-        if ans {
-            let _ = app.opener().open_url(&release_url, None::<&str>);
-        }
+            .show(move |ans| {
+                if ans {
+                    let _ = app_clone.opener().open_url(&release_url, None::<&str>);
+                }
+            });
     }
 }
 
@@ -204,10 +238,13 @@ pub fn run() {
                 }
             });
 
-            // 起動時にバックグラウンドで最新リリースを確認
+            // 起動から2秒後にバックグラウンドで最新リリースを確認
             let app_handle_update = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                check_github_update(app_handle_update).await;
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                tauri::async_runtime::spawn(async move {
+                    check_github_update(app_handle_update).await;
+                });
             });
 
             Ok(())
