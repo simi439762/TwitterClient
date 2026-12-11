@@ -1,5 +1,7 @@
 use base64::{engine::general_purpose, Engine as _};
-use tauri::{WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use std::fs;
+use std::path::PathBuf;
+use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use tauri_plugin_opener::OpenerExt;
 
@@ -61,7 +63,128 @@ fn trim_all_webview_memory() {
     }
 }
 
-/// アプリ内で開くことを許可するドメインか判定
+fn get_themes_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let base_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let themes_dir = base_dir.join("themes");
+    if !themes_dir.exists() {
+        fs::create_dir_all(&themes_dir).map_err(|e| e.to_string())?;
+    }
+
+    let sample_path = themes_dir.join("sample-custom.css");
+    if !sample_path.exists() {
+        let sample_css = [
+            "/* TwitterClient カスタムテーマ サンプル */",
+            "body, [data-testid=\"primaryColumn\"], header[role=\"banner\"] {",
+            "  background-color: #1a1019 !important;",
+            "}",
+            "[data-testid=\"SideNav_NewTweet_Button\"],",
+            "[data-testid=\"tweetButtonInline\"],",
+            "[data-testid=\"tweetButton\"] {",
+            "  background-color: #ff6b9d !important;",
+            "}",
+        ]
+        .join("\n");
+        let _ = fs::write(sample_path, sample_css);
+    }
+
+    Ok(themes_dir)
+}
+
+#[tauri::command]
+fn set_webview_zoom(webview: tauri::Webview, scale: f64) -> Result<(), String> {
+    webview.set_zoom(scale).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_custom_themes(app: tauri::AppHandle) -> Result<Vec<String>, String> {
+    let dir = get_themes_dir(&app)?;
+    let mut files = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                if let Some(ext) = path.extension() {
+                    if ext.eq_ignore_ascii_case("css") {
+                        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                            files.push(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+#[tauri::command]
+fn load_custom_theme(app: tauri::AppHandle, filename: String) -> Result<String, String> {
+    if filename.contains("..") || filename.contains('/') || filename.contains('\\') {
+        return Err("Invalid filename".to_string());
+    }
+    let dir = get_themes_dir(&app)?;
+    let target = dir.join(&filename);
+    let mut css = fs::read_to_string(&target).map_err(|e| e.to_string())?;
+
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+
+            let mime = match ext.as_str() {
+                "png" => "image/png",
+                "jpg" | "jpeg" => "image/jpeg",
+                "webp" => "image/webp",
+                "gif" => "image/gif",
+                _ => continue,
+            };
+
+            if css.contains(name) {
+                if let Ok(bytes) = fs::read(&path) {
+                    let b64 = general_purpose::STANDARD.encode(bytes);
+                    let data_url = format!("data:{};base64,{}", mime, b64);
+                    css = css.replace(name, &data_url);
+                }
+            }
+        }
+    }
+
+    Ok(css)
+}
+
+#[tauri::command]
+fn open_themes_folder(app: tauri::AppHandle) -> Result<String, String> {
+    let dir = get_themes_dir(&app)?;
+    let path_str = dir.to_string_lossy().to_string();
+
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        app.opener()
+            .open_path(&path_str, None::<&str>)
+            .map_err(|e| e.to_string())?;
+    }
+
+    Ok(path_str)
+}
+
 fn is_internal_url(url: &tauri::Url) -> bool {
     let scheme = url.scheme();
     if scheme != "http" && scheme != "https" {
@@ -82,7 +205,6 @@ fn is_internal_url(url: &tauri::Url) -> bool {
     false
 }
 
-/// "v0.3.0.1" と "0.3.0" のようなバージョン文字列を比較し、latest が新しければ true を返す
 fn is_newer_version(latest: &str, current: &str) -> bool {
     let parse = |v: &str| -> Vec<u32> {
         v.trim_start_matches(['v', 'V'])
@@ -95,7 +217,6 @@ fn is_newer_version(latest: &str, current: &str) -> bool {
     l > c
 }
 
-/// GitHub Releases の最新バージョンを確認してダイアログ通知する
 async fn check_github_update(app: tauri::AppHandle) {
     let current_version = app.package_info().version.to_string();
     let api_host = ["api", "github", "com"].join(".");
@@ -109,42 +230,25 @@ async fn check_github_update(app: tauri::AppHandle) {
         .build()
     {
         Ok(c) => c,
-        Err(e) => {
-            println!("[Updater] Client error: {}", e);
-            return;
-        }
+        Err(_) => return,
     };
 
     let res = match client.get(&api_url).send().await {
         Ok(r) if r.status().is_success() => r,
-        Ok(r) => {
-            println!("[Updater] HTTP error: {}", r.status());
-            return;
-        }
-        Err(e) => {
-            println!("[Updater] Request error: {}", e);
-            return;
-        }
+        _ => return,
     };
 
     let releases: Vec<serde_json::Value> = match res.json().await {
         Ok(list) => list,
-        Err(e) => {
-            println!("[Updater] JSON parse error: {}", e);
-            return;
-        }
+        Err(_) => return,
     };
 
-    // 下書き（draft）以外の最新リリースを1件取得
     let latest_release = match releases
         .into_iter()
         .find(|r| r["draft"].as_bool() != Some(true))
     {
         Some(r) => r,
-        None => {
-            println!("[Updater] No published releases found");
-            return;
-        }
+        None => return,
     };
 
     let latest_tag = latest_release["tag_name"].as_str().unwrap_or("");
@@ -152,11 +256,6 @@ async fn check_github_update(app: tauri::AppHandle) {
         .as_str()
         .unwrap_or("https://github.com")
         .to_string();
-
-    println!(
-        "[Updater] Current: {}, Latest: {}",
-        current_version, latest_tag
-    );
 
     if !latest_tag.is_empty() && is_newer_version(latest_tag, &current_version) {
         let app_clone = app.clone();
@@ -183,16 +282,40 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![
+            set_webview_zoom,
+            list_custom_themes,
+            load_custom_theme,
+            open_themes_folder
+        ])
         .setup(|app| {
+            let _ = get_themes_dir(app.handle());
+
             let logo_bytes = include_bytes!("twitterwebicon.png");
             let logo_b64 = general_purpose::STANDARD.encode(logo_bytes);
             let logo_inject = format!(
-                "window.__CUSTOM_TWITTER_LOGO__ = 'data:image/png;base64,{}';",
+                "window['\x5f\x5fCUSTOM_TWITTER_LOGO\x5f\x5f'] = 'data:image/png;base64,{}';",
                 logo_b64
             );
 
+                        // 起動時に themes フォルダ内の全 .css と画像を読み込んでJS側へ直接渡す
+            let mut themes_map = serde_json::Map::new();
+            if let Ok(files) = list_custom_themes(app.handle().clone()) {
+                for f in files {
+                    if let Ok(css) = load_custom_theme(app.handle().clone(), f.clone()) {
+                        themes_map.insert(f, serde_json::Value::String(css));
+                    }
+                }
+            }
+            let themes_json = serde_json::Value::Object(themes_map).to_string();
+            let themes_inject = format!(
+                "window['\x5f\x5fCUSTOM_THEMES_MAP\x5f\x5f'] = {};",
+                themes_json
+            );
+
             let custom_js = include_str!("custom.js");
-            let full_script = format!("{}\n{}", logo_inject, custom_js);
+            let full_script = format!("{}\n{}\n{}", logo_inject, themes_inject, custom_js);
+
 
             let app_handle_nav = app.handle().clone();
             let app_handle_new_win = app.handle().clone();
@@ -205,13 +328,49 @@ pub fn run() {
             .title("Twitter")
             .inner_size(1200.0, 800.0)
             .zoom_hotkeys_enabled(true)
-            .additional_browser_args("--disk-cache-size=33554432 --media-cache-size=33554432 --js-flags=--max-old-space-size=192 --renderer-process-limit=2")
+            .additional_browser_args("--disk-cache-size=67108864 --media-cache-size=67108864 --js-flags=--max-old-space-size=512")
             .initialization_script(&full_script)
             .on_navigation(move |url| {
+                let url_str = url.as_str();
+                if let Some(host) = url.host_str() {
+                    if host == "tauri.local" || host == "open-themes.local" {
+                        let _ = open_themes_folder(app_handle_nav.clone());
+                        return false;
+                    }
+                    if host == "themes-sync.local" || host == "sync-themes.local" {
+                        let mut map = serde_json::Map::new();
+                        if let Ok(dir) = get_themes_dir(&app_handle_nav) {
+                            if let Ok(entries) = std::fs::read_dir(&dir) {
+                                for entry in entries.flatten() {
+                                    let path = entry.path();
+                                    if path.is_file() {
+                                        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                                            if name.to_lowercase().ends_with(".css") {
+                                                if let Ok(css) = load_custom_theme(app_handle_nav.clone(), name.to_string()) {
+                                                    map.insert(name.to_string(), serde_json::Value::String(css));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let json_str = serde_json::Value::Object(map).to_string();
+                        let script = format!(
+                            "window['\x5f\x5fCUSTOM_THEMES_MAP\x5f\x5f'] = {}; if(window['\x5f\x5fonCustomThemesSynced']) {{ window['\x5f\x5fonCustomThemesSynced'](); }}",
+                            json_str
+                        );
+                        if let Some(win) = app_handle_nav.get_webview_window("main") {
+                            let _ = win.eval(&script);
+                        }
+                        return false;
+                    }
+                }
+
                 if is_internal_url(url) {
                     true
                 } else {
-                    let _ = app_handle_nav.opener().open_url(url.as_str(), None::<&str>);
+                    let _ = app_handle_nav.opener().open_url(url_str, None::<&str>);
                     false
                 }
             })
@@ -238,7 +397,6 @@ pub fn run() {
                 }
             });
 
-            // 起動から2秒後にバックグラウンドで最新リリースを確認
             let app_handle_update = app.handle().clone();
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_secs(2));
