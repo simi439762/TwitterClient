@@ -70,20 +70,74 @@ fn get_themes_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
         fs::create_dir_all(&themes_dir).map_err(|e| e.to_string())?;
     }
 
-    let sample_path = themes_dir.join("sample-custom.css");
+      let sample_path = themes_dir.join("sample-custom.css");
     if !sample_path.exists() {
-        let sample_css = [
-            "/* TwitterClient カスタムテーマ サンプル */",
-            "body, [data-testid=\"primaryColumn\"], header[role=\"banner\"] {",
-            "  background-color: #1a1019 !important;",
-            "}",
-            "[data-testid=\"SideNav_NewTweet_Button\"],",
-            "[data-testid=\"tweetButtonInline\"],",
-            "[data-testid=\"tweetButton\"] {",
-            "  background-color: #ff6b9d !important;",
-            "}",
-        ]
-        .join("\n");
+                let sample_css = r#"/* TwitterClient カスタムテーマ サンプル（同じフォルダに bg.png を置くと背景画像になります） */
+body {
+  background-image: linear-gradient(rgba(0, 0, 0, 0.68), rgba(0, 0, 0, 0.68)), url("bg.png") !important;
+  background-size: cover !important;
+  background-position: center center !important;
+  background-attachment: fixed !important;
+  background-repeat: no-repeat !important;
+  background-color: #0f1419 !important;
+  color: #f7f9f9 !important;
+}
+
+html,
+#react-root,
+main,
+[style*="background-color: rgb(0, 0, 0)"],
+[style*="background-color: rgb(21, 32, 43)"],
+[style*="background-color: rgb(255, 255, 255)"] {
+  background-color: transparent !important;
+}
+
+[data-testid="primaryColumn"],
+header[role="banner"],
+[role="tablist"],
+nav[aria-live="polite"],
+[data-testid="ScrollSnap-List"] {
+  background-color: rgba(15, 20, 25, 0.82) !important;
+  backdrop-filter: blur(8px) !important;
+}
+
+[style*="background-color: rgba(0, 0, 0, 0.65)"],
+[style*="background-color: rgba(21, 32, 43, 0.75)"],
+[style*="background-color: rgba(255, 255, 255, 0.85)"] {
+  background-color: rgba(15, 20, 25, 0.88) !important;
+}
+
+[data-testid="sidebarColumn"] section,
+[data-testid="sidebarColumn"] [role="region"],
+form[role="search"] > div,
+[style*="background-color: rgb(22, 24, 28)"],
+[style*="background-color: rgb(30, 39, 50)"],
+[style*="background-color: rgb(247, 249, 249)"] {
+  background-color: rgba(15, 20, 25, 0.85) !important;
+  backdrop-filter: blur(8px) !important;
+  border-color: rgba(255, 255, 255, 0.15) !important;
+}
+
+[style*="border-color: rgb(47, 51, 54)"],
+[style*="border-color: rgb(56, 68, 77)"],
+[style*="border-color: rgb(239, 243, 244)"] {
+  border-color: rgba(255, 255, 255, 0.14) !important;
+}
+
+[data-testid="primaryColumn"] span,
+[data-testid="primaryColumn"] p,
+[data-testid="primaryColumn"] div[dir="auto"],
+header[role="banner"] span {
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
+}
+
+:fullscreen,
+:-webkit-full-screen {
+  background-color: #000000 !important;
+  background-image: none !important;
+  backdrop-filter: none !important;
+}"#;
+
         let _ = fs::write(sample_path, sample_css);
     }
 
@@ -337,6 +391,18 @@ pub fn run() {
                         let _ = open_themes_folder(app_handle_nav.clone());
                         return false;
                     }
+                                        if host == "set-zoom.local" {
+                        if let Some((_, val_str)) = url.query_pairs().find(|(k, _)| k == "scale") {
+                            if let Ok(scale) = val_str.parse::<f64>() {
+                                let clamped = scale.clamp(0.5, 2.5);
+                                if let Some(win) = app_handle_nav.get_webview_window("main") {
+                                    let _ = win.set_zoom(clamped);
+                                }
+                            }
+                        }
+                        return false;
+                    }
+
                     if host == "themes-sync.local" || host == "sync-themes.local" {
                         let mut map = serde_json::Map::new();
                         if let Ok(dir) = get_themes_dir(&app_handle_nav) {
